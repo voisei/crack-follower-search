@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 팔로워 닉네임 검색기
 // @namespace    crack-follower-search
-// @version      2.0.0
+// @version      2.1.0
 // @updateURL    https://raw.githubusercontent.com/voisei/crack-follower-search/main/crack-follower-search.user.js
 // @downloadURL  https://raw.githubusercontent.com/voisei/crack-follower-search/main/crack-follower-search.user.js
 // @description  팔로워 자동 수집 및 닉네임 검색
@@ -90,13 +90,25 @@
     let scanned = 0;
     let missing = 0;
     let canResume = false;
+    let mode = 'full';
+    let newCount = 0;
+    let knownStreak = 0;
+    let previousDate = Infinity;
+    let newestFirst = true;
+    let baseline = new Set();
+    const BASE_KEY = KEY + ':complete-baseline';
+    try {
+        const ids = JSON.parse(localStorage.getItem(BASE_KEY) || '[]');
+        if (Array.isArray(ids) && ids.every(id => users.has(id))) baseline = new Set(ids);
+    } catch {}
+
 
     // 검색창 생성
     const panel = document.createElement('div');
     panel.id = 'crack-search-panel';
     panel.innerHTML = `
         <div class="cfs-header">
-            <b>🐾 팔로워 검색기 v2</b>
+            <b>🐾 팔로워 검색기 v2.1</b>
             <button id="cfs-fold">−</button>
         </div>
         <div id="cfs-body">
@@ -104,7 +116,10 @@
                 placeholder="닉네임을 입력하세요"
                 autocomplete="off">
             <div class="cfs-buttons">
-                <button id="cfs-start">전체 목록 수집</button>
+                <button id="cfs-new">신규 팔로워만 수집</button>
+            </div>
+            <div class="cfs-buttons" style="margin-top:6px">
+                <button id="cfs-start">전체 목록 갱신</button>
                 <button id="cfs-stop">중지</button>
             </div>
             <div id="cfs-status">저장된 목록 불러오는 중...</div>
@@ -181,7 +196,7 @@
             display: flex;
             gap: 6px;
         }
-        #cfs-start {
+        #cfs-new {
             flex: 1;
             background: #9370db !important;
             color: #fff !important;
@@ -230,8 +245,10 @@
                 KEY,
                 JSON.stringify(Object.fromEntries(users))
             );
+            return true;
         } catch {
             status.textContent = '브라우저 저장 실패';
+            return false;
         }
     }
 
@@ -245,8 +262,10 @@
         $('cfs-count').textContent =
             `저장 ${users.size.toLocaleString()}명` +
             (total ? ` · 이번 조회 ${scanned.toLocaleString()} / ${total.toLocaleString()}명` : '') +
+            ` · 신규 +${newCount.toLocaleString()}명` +
             (keyword ? ` · 검색 ${matches.length}명` : '');
 
+        $('cfs-progress').hidden = mode === 'new';
         $('cfs-progress').max = Math.max(total, scanned, 1);
         $('cfs-progress').value = scanned;
         results.replaceChildren();
@@ -287,7 +306,7 @@
     }
 
     // Read exactly the site's normal 20-item cursor pages; one request at a time.
-    $('cfs-start').onclick = async () => {
+    async function start(requestedMode) {
         if (running) return;
         if (!samePage()) {
             status.textContent = '팔로워 목록에서 새로고침(F5)해 주세요.';
@@ -298,21 +317,36 @@
             return;
         }
 
+        // v2.0 did not persist a proof of a complete scan. Establish a baseline once.
+        const actualMode = requestedMode === 'new' && baseline.size ? 'new' : 'full';
+        if (requestedMode === 'new' && !baseline.size && !canResume) {
+            if (!confirm('최초 전체 수집 기준이 없습니다. 누락 방지를 위해 이번에는 전체 목록을 조회할까요?')) return;
+        }
         running = true;
         stop = false;
+        $('cfs-new').disabled = true;
         $('cfs-start').disabled = true;
         $('cfs-reset').disabled = true;
-        if (!canResume) {
+        if (!canResume || actualMode !== mode) {
             cursor = null;
             seen = new Map();
             scanned = 0;
             missing = 0;
             total = 0;
+            newCount = 0;
+            knownStreak = 0;
+            previousDate = Infinity;
+            newestFirst = true;
         }
+        mode = actualMode;
+        const originalBaseline = baseline;
+        render();
 
         const visited = new Set();
         let pages = 0;
         let done = false;
+        let completeFull = false;
+        let commitBaseline = false;
         let reason = '';
 
         try {
@@ -369,11 +403,17 @@
                 visited.add(cursor);
                 pages++;
                 if (Number.isFinite(data.totalCount) && data.totalCount >= 0) total = data.totalCount;
+                let allKnown = data.followers.length > 0;
                 for (const item of data.followers) {
+                    const date = Date.parse(item?.createdAt || '');
+                    if (!Number.isFinite(date) || date > previousDate) newestFirst = false;
+                    if (Number.isFinite(date)) previousDate = date;
                     const p = item?.profile;
                     const id = p?._id || p?.wrtnUid || item?._id;
                     const name = typeof p?.nickname === 'string' ? p.nickname.trim() : '';
-                    if (!id || !name) { missing++; continue; }
+                    if (!id || !name) { missing++; allKnown = false; continue; }
+                    if (!originalBaseline.has(String(id))) allKnown = false;
+                    if (!users.has(String(id))) newCount++;
                     const uid = typeof p.wrtnUid === 'string' && /^[a-zA-Z0-9_-]+$/.test(p.wrtnUid) ? p.wrtnUid : '';
                     const record = {name, url: uid ? location.origin + '/profile/' + encodeURIComponent(uid) : ''};
                     seen.set(String(id), record);
@@ -390,39 +430,63 @@
                     break;
                 }
                 cursor = next || null;
-                status.textContent = 'API 수집 중 · ' + scanned.toLocaleString() +
+                knownStreak = allKnown ? knownStreak + 1 : 0;
+                status.textContent = (mode === 'new' ? '신규 확인 중 · +' + newCount.toLocaleString() + '명 · 조회 ' : '전체 수집 중 · ') + scanned.toLocaleString() +
                     (total ? ' / ' + total.toLocaleString() : '') + '명';
                 render();
                 if (pages % 5 === 0) save();
 
                 if (!cursor) {
-                    // Only replace old API cache after a normal end-of-pagination.
-                    users.clear();
-                    for (const [id, record] of seen) users.set(id, record);
+                    completeFull = missing === 0 && scanned === total && seen.size === total;
+                    if (mode === 'full' && completeFull) {
+                        // Only remove old records after a verified complete scan.
+                        users.clear();
+                        for (const [id, record] of seen) users.set(id, record);
+                        commitBaseline = true;
+                    } else if (mode === 'new' && completeFull) {
+                        commitBaseline = true;
+                    }
                     done = true;
+                    break;
+                }
+                // Only stop early after two wholly known pages, with newest-first order observed.
+                if (mode === 'new' && newestFirst && knownStreak >= 2) {
+                    done = true;
+                    commitBaseline = true;
                     break;
                 }
                 await sleep(1000);
             }
             canResume = !done && !!cursor;
             status.textContent = stop ? '수집을 중지했습니다.' :
-                done ? '목록 끝에 도달 · 닉네임 ' + seen.size.toLocaleString() + '개' +
-                    (missing ? ' · 닉네임 없는 항목 ' + missing + '개' : '') +
-                    (total && scanned !== total ? ' · 서버 전체 수와 차이 있음' : '') :
+                done ? (mode === 'new' ? '신규 확인 종료 · +' + newCount.toLocaleString() + '명' +
+                    (commitBaseline ? '' : ' · 전체 확인 불가') :
+                    completeFull ? '전체 갱신 완료 · ' + seen.size.toLocaleString() + '명' :
+                    '목록 끝 도달 · 전체 수 불일치 또는 누락 · 기존 목록 유지') :
                 reason || '페이지 이동으로 수집을 중단했습니다.';
         } catch (error) {
             canResume = !!cursor;
             status.textContent = stop ? '수집을 중지했습니다.' :
                 '요청 실패: ' + error.message + ' · 네트워크 또는 로그인 상태를 확인해 주세요.';
         } finally {
-            save();
+            if (save() && commitBaseline) {
+                try {
+                    const nextBaseline = mode === 'full' ? new Set(seen.keys()) : new Set([...originalBaseline, ...seen.keys()]);
+                    localStorage.setItem(BASE_KEY, JSON.stringify([...nextBaseline]));
+                    baseline = nextBaseline;
+                } catch { status.textContent += ' · 신규 수집 기준 저장 실패'; }
+            }
             render();
             running = false;
+            $('cfs-new').disabled = false;
             $('cfs-start').disabled = false;
-            $('cfs-start').textContent = canResume ? '이어서 수집' : '전체 목록 수집';
+            $('cfs-new').textContent = canResume && mode === 'new' ? '신규 이어서 수집' : '신규 팔로워만 수집';
+            $('cfs-start').textContent = canResume && mode === 'full' ? '전체 이어서 수집' : '전체 목록 갱신';
             $('cfs-reset').disabled = false;
         }
-    };
+    }
+    $('cfs-new').onclick = () => start('new');
+    $('cfs-start').onclick = () => start('full');
 
     $('cfs-stop').onclick = () => {
         stop = true;
@@ -440,9 +504,12 @@
         seen.clear();
         cursor = null;
         canResume = false;
-        scanned = total = missing = 0;
-        $('cfs-start').textContent = '전체 목록 수집';
+        scanned = total = missing = newCount = 0;
+        baseline.clear();
+        $('cfs-start').textContent = '전체 목록 갱신';
+        $('cfs-new').textContent = '신규 팔로워만 수집';
         localStorage.removeItem(KEY);
+        localStorage.removeItem(BASE_KEY);
         status.textContent = '저장된 목록을 삭제했습니다.';
         render();
     };
@@ -476,7 +543,7 @@
         $('cfs-fold').textContent = hidden ? '−' : '+';
     };
 
-    status.textContent = '팔로워 목록 로딩 후 수집을 시작해 주세요.';
+    status.textContent = baseline.size ? '기존 목록 유지 · 신규 수집 가능' : '최초 1회 전체 목록 갱신이 필요합니다.';
     render();
     }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, {once:true});
