@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         크랙 팔로워 닉네임 검색기
 // @namespace    crack-follower-search
-// @version      1.0.0
+// @version      1.0.1
+// @updateURL    https://raw.githubusercontent.com/voisei/crack-follower-search/main/crack-follower-search.user.js
+// @downloadURL  https://raw.githubusercontent.com/voisei/crack-follower-search/main/crack-follower-search.user.js
 // @description  팔로워 자동 수집 및 닉네임 검색
 // @match        https://crack.wrtn.ai/profile/*/follow*
 // @grant        none
@@ -220,8 +222,8 @@
     // 팔로우 버튼 찾기
     const followPattern = /^(팔로우|팔로잉|맞팔로우|팔로우 취소)$/;
 
-    function getButtons() {
-        return [...document.querySelectorAll(
+    function getButtons(root = document) {
+        return [...root.querySelectorAll(
             'button, [role="button"]'
         )].filter(el =>
             !panel.contains(el) &&
@@ -230,36 +232,40 @@
         );
     }
 
-    // 팔로워 목록의 스크롤 영역 찾기
+    // 실제 팔로워 행을 가장 많이 포함하는 스크롤 컨테이너 선택
     function findScrollArea() {
-        const first = getButtons()[0];
-        if (!first) return null;
+        const buttons = getButtons();
+        if (!buttons.length) return null;
+        const candidates = new Set();
 
-        let el = first.parentElement;
-
-        while (el && el !== document.body) {
-            const css = getComputedStyle(el);
-
-            if (
-                /auto|scroll|overlay/.test(css.overflowY) &&
-                el.clientHeight > 50 &&
-                el.scrollHeight > el.clientHeight
-            ) {
-                return el;
+        for (const button of buttons.slice(0, 24)) {
+            for (let el = button.parentElement; el && el !== document.body; el = el.parentElement) {
+                if (/auto|scroll|overlay/.test(getComputedStyle(el).overflowY) &&
+                    el.clientHeight > 50 && el.scrollHeight > el.clientHeight) {
+                    candidates.add(el);
+                }
             }
-
-            el = el.parentElement;
         }
 
-        return document.scrollingElement;
+        let best = null;
+        let score = 0;
+        for (const el of candidates) {
+            const n = buttons.filter(button => el.contains(button)).length;
+            if (n > score) {
+                score = n;
+                best = el;
+            }
+        }
+        return best || document.scrollingElement;
     }
 
     // 현재 화면에 불러온 닉네임 수집
-    function collect() {
-        for (const button of getButtons()) {
+    function collect(area = document) {
+        const buttons = getButtons(area);
+        for (const button of buttons) {
             let row = button.parentElement;
 
-            for (let i = 0; row && i < 8; i++) {
+            for (let i = 0; row && i < 8 && row !== area && row !== document.body; i++) {
                 const text = row.innerText.trim();
 
                 const name = text.replace(
@@ -306,72 +312,96 @@
                 row = row.parentElement;
             }
         }
+        return buttons.length;
     }
 
-    // 자동 스크롤
+    // 자동 스크롤: 끝부분의 추가 로딩을 기다리고 제한적으로 다시 접근
     $('cfs-start').onclick = async () => {
         if (running) return;
 
-        const area = findScrollArea();
-
+        let area = findScrollArea();
         if (!area) {
-            status.textContent = '팔로워 목록을 찾을 수 없습니다.';
+            status.textContent = '팔로워 목록을 찾을 수 없습니다. 목록 화면에서 F5를 눌러 주세요.';
             return;
         }
 
         running = true;
         stop = false;
-
         $('cfs-start').disabled = true;
         $('cfs-reset').disabled = true;
 
-        let stable = 0;
+        let retries = 0;
         let rounds = 0;
-        let completed = false;
+        let rows = 0;
+        let noMove = 0;
+        let reason = '';
 
         try {
-            area.scrollTop = 0;
+            area.scrollTo({top: 0, behavior: 'instant'});
             await sleep(800);
 
             while (!stop) {
-                collect();
-                render();
-
-                status.textContent =
-                    `자동 수집 중... ${users.size.toLocaleString()}명`;
-
-                const previousTop = area.scrollTop;
-                const previousHeight = area.scrollHeight;
-                const previousSize = users.size;
-
-                area.scrollTop += Math.max(
-                    100,
-                    area.clientHeight * 0.8
-                );
-
-                await sleep(650);
-                collect();
-
-                const unchanged =
-                    Math.abs(area.scrollTop - previousTop) < 2 &&
-                    area.scrollHeight === previousHeight &&
-                    users.size === previousSize;
-
-                stable = unchanged ? stable + 1 : 0;
-
-                if (++rounds % 10 === 0) save();
-
-                if (stable >= 8) {
-                    completed = true;
+                if (new URLSearchParams(location.search).get('type') !== 'follower') {
+                    reason = '팔로워 페이지에서 벗어나 수집을 중단했습니다.';
                     break;
                 }
+                if (!area.isConnected) {
+                    area = findScrollArea();
+                    if (!area) {
+                        reason = '목록 영역이 사라졌습니다. F5 후 다시 수집해 주세요.';
+                        break;
+                    }
+                }
+
+                const before = users.size;
+                rows = collect(area);
+                if (before !== users.size || rounds === 0) render();
+
+                const top = area.scrollTop;
+                const height = area.scrollHeight;
+                const atEnd = height - area.clientHeight - top <= 6;
+
+                if (atEnd) {
+                    status.textContent = '추가 목록 로딩 확인 중 (' + (retries + 1) + '/5) · 저장 ' + users.size.toLocaleString() + '명';
+                    // 바닥 직전으로 조금 이동한 뒤 다시 접근하여 일반 무한 스크롤 로딩을 확인.
+                    area.scrollTo({top: Math.max(0, top - Math.min(240, area.clientHeight / 2)), behavior: 'instant'});
+                    await sleep(300);
+                    if (stop) break;
+                    area.scrollTo({top: area.scrollHeight, behavior: 'instant'});
+                    await sleep(3000);
+                    const after = collect(area);
+                    const changed = area.scrollHeight > height + 2 || after > rows || users.size > before;
+                    retries = changed ? 0 : retries + 1;
+                    rows = after;
+                    render();
+                    save();
+
+                    if (retries >= 5) {
+                        reason = '더 이상 목록이 로딩되지 않아 종료 · 저장 ' + users.size.toLocaleString() + '명 / 현재 목록 버튼 ' + rows.toLocaleString() + '개. 전체 수집 여부는 확인되지 않았습니다.';
+                        break;
+                    }
+                } else {
+                    retries = 0;
+                    status.textContent = '자동 수집 중... ' + users.size.toLocaleString() + '명 · 스크롤 ' + Math.round(top / Math.max(1, height - area.clientHeight) * 100) + '%';
+                    area.scrollTo({top: top + Math.max(60, area.clientHeight * 0.85), behavior: 'instant'});
+                    await sleep(650);
+                    if (Math.abs(area.scrollTop - top) < 2 && area.scrollHeight === height) {
+                        noMove++;
+                    } else {
+                        noMove = 0;
+                    }
+                    if (noMove >= 5) {
+                        reason = '스크롤이 이동하지 않습니다. 목록을 직접 내려 보거나 F5 후 다시 수집해 주세요.';
+                        break;
+                    }
+                }
+
+                if (++rounds % 10 === 0) save();
             }
 
             status.textContent = stop
                 ? '수집을 중지했습니다.'
-                : completed
-                    ? '목록 끝에 도달했습니다. 수집 종료.'
-                    : '수집 종료';
+                : reason || '수집 종료 (전체 수집 여부 미확인)';
 
         } catch (error) {
             status.textContent = '수집 오류: ' + error.message;
