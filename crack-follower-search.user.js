@@ -1,39 +1,102 @@
 // ==UserScript==
 // @name         크랙 팔로워 닉네임 검색기
 // @namespace    crack-follower-search
-// @version      1.0.1
+// @version      2.0.0
 // @updateURL    https://raw.githubusercontent.com/voisei/crack-follower-search/main/crack-follower-search.user.js
 // @downloadURL  https://raw.githubusercontent.com/voisei/crack-follower-search/main/crack-follower-search.user.js
 // @description  팔로워 자동 수집 및 닉네임 검색
 // @match        https://crack.wrtn.ai/profile/*/follow*
 // @grant        none
-// @run-at       document-idle
+// @run-at       document-start
 // ==/UserScript==
 
 (function () {
     'use strict';
 
     if (new URLSearchParams(location.search).get('type') !== 'follower') return;
-    if (document.getElementById('crack-search-panel')) return;
+    const route = location.pathname;
+    const samePage = () => location.pathname === route &&
+        new URLSearchParams(location.search).get('type') === 'follower';
 
-    const KEY = 'crack-followers-v1:' + location.pathname;
+    // Observe only the follower-list GET request the site itself makes.
+    // No credential is saved, displayed, or sent to any other destination.
+    let endpoint = null;
+    let auth = null;
+    let credentialMode = 'same-origin';
+    const nativeFetch = window.fetch.bind(window);
+    const requestInfo = new WeakMap();
+
+    function followerURL(value) {
+        try {
+            const u = new URL(value, location.href);
+            if (u.origin !== 'https://crack-api.wrtn.ai' ||
+                !/^\/crack-api\/profiles\/[a-zA-Z0-9_-]+\/followers\/?$/.test(u.pathname)) return null;
+            return u;
+        } catch { return null; }
+    }
+
+    const originalOpen = XMLHttpRequest.prototype.open;
+    const originalHeader = XMLHttpRequest.prototype.setRequestHeader;
+    const originalSend = XMLHttpRequest.prototype.send;
+
+    XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+        const result = originalOpen.call(this, method, url, ...rest);
+        requestInfo.delete(this);
+        const u = String(method).toUpperCase() === 'GET' && samePage() ? followerURL(url) : null;
+        if (u) requestInfo.set(this, {url: u, authorization: null});
+        return result;
+    };
+
+    XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+        const result = originalHeader.call(this, name, value);
+        const info = requestInfo.get(this);
+        if (info && String(name).toLowerCase() === 'authorization') info.authorization = String(value);
+        return result;
+    };
+
+    XMLHttpRequest.prototype.send = function (...args) {
+        const info = requestInfo.get(this);
+        if (info && samePage()) {
+            this.addEventListener('load', () => {
+                if (!samePage() || this.status < 200 || this.status >= 300) return;
+                let body;
+                try { body = this.responseType === 'json' ? this.response : JSON.parse(this.responseText); }
+                catch { return; }
+                if (body?.result !== 'SUCCESS' || !Array.isArray(body?.data?.followers)) return;
+                if (endpoint && endpoint !== info.url.origin + info.url.pathname) return;
+                endpoint = info.url.origin + info.url.pathname;
+                auth = info.authorization;
+                credentialMode = this.withCredentials ? 'include' : 'same-origin';
+            }, {once: true});
+        }
+        return originalSend.apply(this, args);
+    };
+
+    function init() {
+    if (!samePage() || document.getElementById('crack-search-panel')) return;
+
+    // Separate API cache; v1 cache remains untouched as a backup.
+    const KEY = 'crack-followers-v2:' + route;
     const sleep = ms => new Promise(r => setTimeout(r, ms));
-
     let saved = {};
-    try {
-        saved = JSON.parse(localStorage.getItem(KEY) || '{}') || {};
-    } catch {}
-
+    try { saved = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch {}
     const users = new Map(Object.entries(saved));
     let running = false;
     let stop = false;
+    let total = 0;
+    let controller = null;
+    let cursor = null;
+    let seen = new Map();
+    let scanned = 0;
+    let missing = 0;
+    let canResume = false;
 
     // 검색창 생성
     const panel = document.createElement('div');
     panel.id = 'crack-search-panel';
     panel.innerHTML = `
         <div class="cfs-header">
-            <b>🐾 팔로워 검색기</b>
+            <b>🐾 팔로워 검색기 v2</b>
             <button id="cfs-fold">−</button>
         </div>
         <div id="cfs-body">
@@ -46,6 +109,7 @@
             </div>
             <div id="cfs-status">저장된 목록 불러오는 중...</div>
             <div id="cfs-count"></div>
+            <progress id="cfs-progress" max="1" value="0" style="width:100%;height:12px"></progress>
             <div id="cfs-results"></div>
             <div class="cfs-footer">
                 <button id="cfs-export">목록 내보내기</button>
@@ -180,8 +244,11 @@
 
         $('cfs-count').textContent =
             `저장 ${users.size.toLocaleString()}명` +
+            (total ? ` · 이번 조회 ${scanned.toLocaleString()} / ${total.toLocaleString()}명` : '') +
             (keyword ? ` · 검색 ${matches.length}명` : '');
 
+        $('cfs-progress').max = Math.max(total, scanned, 1);
+        $('cfs-progress').value = scanned;
         results.replaceChildren();
 
         if (!keyword) {
@@ -219,109 +286,15 @@
         }
     }
 
-    // 팔로우 버튼 찾기
-    const followPattern = /^(팔로우|팔로잉|맞팔로우|팔로우 취소)$/;
-
-    function getButtons(root = document) {
-        return [...root.querySelectorAll(
-            'button, [role="button"]'
-        )].filter(el =>
-            !panel.contains(el) &&
-            el.getClientRects().length &&
-            followPattern.test(el.innerText.trim())
-        );
-    }
-
-    // 실제 팔로워 행을 가장 많이 포함하는 스크롤 컨테이너 선택
-    function findScrollArea() {
-        const buttons = getButtons();
-        if (!buttons.length) return null;
-        const candidates = new Set();
-
-        for (const button of buttons.slice(0, 24)) {
-            for (let el = button.parentElement; el && el !== document.body; el = el.parentElement) {
-                if (/auto|scroll|overlay/.test(getComputedStyle(el).overflowY) &&
-                    el.clientHeight > 50 && el.scrollHeight > el.clientHeight) {
-                    candidates.add(el);
-                }
-            }
-        }
-
-        let best = null;
-        let score = 0;
-        for (const el of candidates) {
-            const n = buttons.filter(button => el.contains(button)).length;
-            if (n > score) {
-                score = n;
-                best = el;
-            }
-        }
-        return best || document.scrollingElement;
-    }
-
-    // 현재 화면에 불러온 닉네임 수집
-    function collect(area = document) {
-        const buttons = getButtons(area);
-        for (const button of buttons) {
-            let row = button.parentElement;
-
-            for (let i = 0; row && i < 8 && row !== area && row !== document.body; i++) {
-                const text = row.innerText.trim();
-
-                const name = text.replace(
-                    /\s*(팔로우 취소|맞팔로우|팔로잉|팔로우)\s*$/,
-                    ''
-                ).trim();
-
-                const buttonCount = [...row.querySelectorAll(
-                    'button, [role="button"]'
-                )].filter(b =>
-                    followPattern.test(b.innerText.trim())
-                ).length;
-
-                if (
-                    name &&
-                    name !== text &&
-                    name.length <= 60 &&
-                    !name.includes('\n') &&
-                    buttonCount === 1
-                ) {
-                    let url = '';
-
-                    const link = row.querySelector(
-                        'a[href*="/profile/"]'
-                    );
-
-                    if (link) {
-                        const parsed = new URL(link.href, location.href);
-
-                        if (
-                            parsed.origin === location.origin &&
-                            /^\/profile\/[^/]+\/?$/.test(parsed.pathname)
-                        ) {
-                            url = parsed.href;
-                        }
-                    }
-
-                    const key = url || 'name:' + name;
-
-                    users.set(key, { name, url });
-                    break;
-                }
-
-                row = row.parentElement;
-            }
-        }
-        return buttons.length;
-    }
-
-    // 자동 스크롤: 끝부분의 추가 로딩을 기다리고 제한적으로 다시 접근
+    // Read exactly the site's normal 20-item cursor pages; one request at a time.
     $('cfs-start').onclick = async () => {
         if (running) return;
-
-        let area = findScrollArea();
-        if (!area) {
-            status.textContent = '팔로워 목록을 찾을 수 없습니다. 목록 화면에서 F5를 눌러 주세요.';
+        if (!samePage()) {
+            status.textContent = '팔로워 목록에서 새로고침(F5)해 주세요.';
+            return;
+        }
+        if (!endpoint) {
+            status.textContent = '사이트의 팔로워 요청을 아직 확인하지 못했습니다. F5 후 목록이 나타난 뒤 다시 눌러 주세요.';
             return;
         }
 
@@ -329,93 +302,131 @@
         stop = false;
         $('cfs-start').disabled = true;
         $('cfs-reset').disabled = true;
+        if (!canResume) {
+            cursor = null;
+            seen = new Map();
+            scanned = 0;
+            missing = 0;
+            total = 0;
+        }
 
-        let retries = 0;
-        let rounds = 0;
-        let rows = 0;
-        let noMove = 0;
+        const visited = new Set();
+        let pages = 0;
+        let done = false;
         let reason = '';
 
         try {
-            area.scrollTo({top: 0, behavior: 'instant'});
-            await sleep(800);
-
-            while (!stop) {
-                if (new URLSearchParams(location.search).get('type') !== 'follower') {
-                    reason = '팔로워 페이지에서 벗어나 수집을 중단했습니다.';
+            while (!stop && samePage()) {
+                if (pages >= 1000) {
+                    reason = '안전 요청 한도에 도달했습니다. 이어서 수집할 수 있습니다.';
                     break;
                 }
-                if (!area.isConnected) {
-                    area = findScrollArea();
-                    if (!area) {
-                        reason = '목록 영역이 사라졌습니다. F5 후 다시 수집해 주세요.';
+                if (visited.has(cursor)) {
+                    reason = '동일한 페이지 커서가 반복되어 수집을 중단했습니다.';
+                    break;
+                }
+                const url = new URL(endpoint);
+                url.searchParams.set('limit', '20');
+                if (cursor) url.searchParams.set('cursor', cursor);
+
+                controller = new AbortController();
+                const timeout = setTimeout(() => controller?.abort(), 20000);
+                let response, body;
+                try {
+                    const headers = {Accept: 'application/json'};
+                    // Reuse the site's own in-memory authorization ONLY for its observed follower endpoint.
+                    if (auth) headers.Authorization = auth;
+                    response = await nativeFetch(url.href, {
+                        method: 'GET', credentials: credentialMode,
+                        headers, signal: controller.signal, redirect: 'error'
+                    });
+                    if (response.status === 429) {
+                        const retry = response.headers.get('Retry-After');
+                        reason = '서버 요청 제한(429). 자동 재시도하지 않습니다.' +
+                            (retry ? ' Retry-After: ' + retry : ' 충분히 쉬었다가 다시 시도해 주세요.');
                         break;
                     }
+                    if (response.status === 401 || response.status === 403) {
+                        reason = '서버가 조회를 허용하지 않습니다(' + response.status + '). 로그인 및 페이지 상태를 확인해 주세요.';
+                        break;
+                    }
+                    if (!response.ok) {
+                        reason = '서버 오류 HTTP ' + response.status + '. 자동 요청을 중단했습니다.';
+                        break;
+                    }
+                    body = await response.json();
+                } finally {
+                    clearTimeout(timeout);
+                    controller = null;
+                }
+                if (stop || !samePage()) break;
+                const data = body?.data;
+                if (body?.result !== 'SUCCESS' || !Array.isArray(data?.followers)) {
+                    reason = '예상한 팔로워 응답이 아니어서 수집을 중단했습니다.';
+                    break;
                 }
 
-                const before = users.size;
-                rows = collect(area);
-                if (before !== users.size || rounds === 0) render();
-
-                const top = area.scrollTop;
-                const height = area.scrollHeight;
-                const atEnd = height - area.clientHeight - top <= 6;
-
-                if (atEnd) {
-                    status.textContent = '추가 목록 로딩 확인 중 (' + (retries + 1) + '/5) · 저장 ' + users.size.toLocaleString() + '명';
-                    // 바닥 직전으로 조금 이동한 뒤 다시 접근하여 일반 무한 스크롤 로딩을 확인.
-                    area.scrollTo({top: Math.max(0, top - Math.min(240, area.clientHeight / 2)), behavior: 'instant'});
-                    await sleep(300);
-                    if (stop) break;
-                    area.scrollTo({top: area.scrollHeight, behavior: 'instant'});
-                    await sleep(3000);
-                    const after = collect(area);
-                    const changed = area.scrollHeight > height + 2 || after > rows || users.size > before;
-                    retries = changed ? 0 : retries + 1;
-                    rows = after;
-                    render();
-                    save();
-
-                    if (retries >= 5) {
-                        reason = '더 이상 목록이 로딩되지 않아 종료 · 저장 ' + users.size.toLocaleString() + '명 / 현재 목록 버튼 ' + rows.toLocaleString() + '개. 전체 수집 여부는 확인되지 않았습니다.';
-                        break;
-                    }
-                } else {
-                    retries = 0;
-                    status.textContent = '자동 수집 중... ' + users.size.toLocaleString() + '명 · 스크롤 ' + Math.round(top / Math.max(1, height - area.clientHeight) * 100) + '%';
-                    area.scrollTo({top: top + Math.max(60, area.clientHeight * 0.85), behavior: 'instant'});
-                    await sleep(650);
-                    if (Math.abs(area.scrollTop - top) < 2 && area.scrollHeight === height) {
-                        noMove++;
-                    } else {
-                        noMove = 0;
-                    }
-                    if (noMove >= 5) {
-                        reason = '스크롤이 이동하지 않습니다. 목록을 직접 내려 보거나 F5 후 다시 수집해 주세요.';
-                        break;
-                    }
+                visited.add(cursor);
+                pages++;
+                if (Number.isFinite(data.totalCount) && data.totalCount >= 0) total = data.totalCount;
+                for (const item of data.followers) {
+                    const p = item?.profile;
+                    const id = p?._id || p?.wrtnUid || item?._id;
+                    const name = typeof p?.nickname === 'string' ? p.nickname.trim() : '';
+                    if (!id || !name) { missing++; continue; }
+                    const uid = typeof p.wrtnUid === 'string' && /^[a-zA-Z0-9_-]+$/.test(p.wrtnUid) ? p.wrtnUid : '';
+                    const record = {name, url: uid ? location.origin + '/profile/' + encodeURIComponent(uid) : ''};
+                    seen.set(String(id), record);
+                    users.set(String(id), record);
                 }
+                scanned += data.followers.length;
+                const next = data.nextCursor;
+                if (next != null && next !== '' && typeof next !== 'string') {
+                    reason = '다음 페이지 커서 형식이 올바르지 않습니다.';
+                    break;
+                }
+                if (next && (visited.has(next) || data.followers.length === 0)) {
+                    reason = '다음 페이지가 반복되거나 비어 있어 중단했습니다.';
+                    break;
+                }
+                cursor = next || null;
+                status.textContent = 'API 수집 중 · ' + scanned.toLocaleString() +
+                    (total ? ' / ' + total.toLocaleString() : '') + '명';
+                render();
+                if (pages % 5 === 0) save();
 
-                if (++rounds % 10 === 0) save();
+                if (!cursor) {
+                    // Only replace old API cache after a normal end-of-pagination.
+                    users.clear();
+                    for (const [id, record] of seen) users.set(id, record);
+                    done = true;
+                    break;
+                }
+                await sleep(1000);
             }
-
-            status.textContent = stop
-                ? '수집을 중지했습니다.'
-                : reason || '수집 종료 (전체 수집 여부 미확인)';
-
+            canResume = !done && !!cursor;
+            status.textContent = stop ? '수집을 중지했습니다.' :
+                done ? '목록 끝에 도달 · 닉네임 ' + seen.size.toLocaleString() + '개' +
+                    (missing ? ' · 닉네임 없는 항목 ' + missing + '개' : '') +
+                    (total && scanned !== total ? ' · 서버 전체 수와 차이 있음' : '') :
+                reason || '페이지 이동으로 수집을 중단했습니다.';
         } catch (error) {
-            status.textContent = '수집 오류: ' + error.message;
+            canResume = !!cursor;
+            status.textContent = stop ? '수집을 중지했습니다.' :
+                '요청 실패: ' + error.message + ' · 네트워크 또는 로그인 상태를 확인해 주세요.';
         } finally {
             save();
             render();
             running = false;
             $('cfs-start').disabled = false;
+            $('cfs-start').textContent = canResume ? '이어서 수집' : '전체 목록 수집';
             $('cfs-reset').disabled = false;
         }
     };
 
     $('cfs-stop').onclick = () => {
         stop = true;
+        controller?.abort();
     };
 
     query.addEventListener('input', render);
@@ -426,6 +437,11 @@
         if (!confirm('저장한 팔로워 목록을 삭제할까요?')) return;
 
         users.clear();
+        seen.clear();
+        cursor = null;
+        canResume = false;
+        scanned = total = missing = 0;
+        $('cfs-start').textContent = '전체 목록 수집';
         localStorage.removeItem(KEY);
         status.textContent = '저장된 목록을 삭제했습니다.';
         render();
@@ -460,6 +476,9 @@
         $('cfs-fold').textContent = hidden ? '−' : '+';
     };
 
-    status.textContent = '수집 준비 완료';
+    status.textContent = '팔로워 목록 로딩 후 수집을 시작해 주세요.';
     render();
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, {once:true});
+    else init();
 })();
