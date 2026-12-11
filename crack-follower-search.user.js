@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 팔로워 닉네임 검색기
 // @namespace    crack-follower-search
-// @version      2.1.0
+// @version      2.1.1
 // @updateURL    https://raw.githubusercontent.com/voisei/crack-follower-search/main/crack-follower-search.user.js
 // @downloadURL  https://raw.githubusercontent.com/voisei/crack-follower-search/main/crack-follower-search.user.js
 // @description  팔로워 자동 수집 및 닉네임 검색
@@ -108,20 +108,25 @@
     panel.id = 'crack-search-panel';
     panel.innerHTML = `
         <div class="cfs-header">
-            <b>🐾 팔로워 검색기 v2.1</b>
+            <b>🐾 팔로워 검색기 v2.1.1</b>
             <button id="cfs-fold">−</button>
         </div>
         <div id="cfs-body">
             <input id="cfs-query"
                 placeholder="닉네임을 입력하세요"
                 autocomplete="off">
-            <div class="cfs-buttons">
-                <button id="cfs-new">신규 팔로워만 수집</button>
-            </div>
-            <div class="cfs-buttons" style="margin-top:6px">
-                <button id="cfs-start">전체 목록 갱신</button>
-                <button id="cfs-stop">중지</button>
-            </div>
+            <section class="cfs-mode cfs-full">
+                <div class="cfs-mode-title">전체 목록 수집</div>
+                <div class="cfs-mode-desc">처음부터 모든 팔로워를 조회합니다.<br>최초 수집 · 언팔로우 · 닉네임 갱신</div>
+                <button id="cfs-start">전체 목록 수집 시작</button>
+            </section>
+            <section class="cfs-mode cfs-new">
+                <div class="cfs-mode-title">신규 팔로워 수집</div>
+                <div class="cfs-mode-desc">기존 목록은 유지하고 새 팔로워만 추가합니다.</div>
+                <div id="cfs-new-note"></div>
+                <button id="cfs-new">신규 팔로워 수집 시작</button>
+            </section>
+            <button id="cfs-stop" disabled>수집 중지</button>
             <div id="cfs-status">저장된 목록 불러오는 중...</div>
             <div id="cfs-count"></div>
             <progress id="cfs-progress" max="1" value="0" style="width:100%;height:12px"></progress>
@@ -196,10 +201,58 @@
             display: flex;
             gap: 6px;
         }
-        #cfs-new {
-            flex: 1;
-            background: #9370db !important;
+        #crack-search-panel .cfs-mode {
+            border: 1px solid #dedee5;
+            border-radius: 10px;
+            padding: 10px;
+            margin-bottom: 8px;
+            background: #fafafa;
+        }
+        #crack-search-panel .cfs-mode.cfs-new {
+            border-color: #c7b5f0;
+            background: #f7f3ff;
+        }
+        #crack-search-panel .cfs-mode-title {
+            font-size: 14px;
+            font-weight: 700;
+            line-height: 1.4;
+        }
+        #crack-search-panel .cfs-mode-desc,
+        #cfs-new-note {
+            color: #686875;
+            font-size: 12px;
+            line-height: 1.5;
+            margin: 5px 0 8px;
+        }
+        #cfs-new-note:empty { display: none; }
+        #crack-search-panel #cfs-start,
+        #crack-search-panel #cfs-new,
+        #crack-search-panel #cfs-stop {
+            width: 100%;
+        }
+        #cfs-start {
+            background: #353541 !important;
             color: #fff !important;
+        }
+        #cfs-new {
+            background: #7955bc !important;
+            color: #fff !important;
+        }
+        #cfs-stop {
+            border: 1px solid #ddd !important;
+            background: #fff !important;
+        }
+        #crack-search-panel {
+            max-height: calc(100dvh - 110px);
+            display: flex;
+            flex-direction: column;
+        }
+        #crack-search-panel .cfs-header {
+            flex-shrink: 0;
+        }
+        #cfs-body {
+            overflow-y: auto;
+            min-height: 0;
         }
         #cfs-status {
             color: #777;
@@ -265,6 +318,9 @@
             ` · 신규 +${newCount.toLocaleString()}명` +
             (keyword ? ` · 검색 ${matches.length}명` : '');
 
+        $('cfs-new-note').textContent = baseline.size ? '' : '최초 1회 전체 목록 수집을 완료해 주세요.';
+        $('cfs-new').disabled = running || !baseline.size;
+        $('cfs-stop').disabled = !running;
         $('cfs-progress').hidden = mode === 'new';
         $('cfs-progress').max = Math.max(total, scanned, 1);
         $('cfs-progress').value = scanned;
@@ -318,10 +374,11 @@
         }
 
         // v2.0 did not persist a proof of a complete scan. Establish a baseline once.
-        const actualMode = requestedMode === 'new' && baseline.size ? 'new' : 'full';
-        if (requestedMode === 'new' && !baseline.size && !canResume) {
-            if (!confirm('최초 전체 수집 기준이 없습니다. 누락 방지를 위해 이번에는 전체 목록을 조회할까요?')) return;
+        if (requestedMode === 'new' && !baseline.size) {
+            status.textContent = '먼저 전체 목록 수집을 완료해 주세요.';
+            return;
         }
+        const actualMode = requestedMode;
         running = true;
         stop = false;
         $('cfs-new').disabled = true;
@@ -461,7 +518,7 @@
             status.textContent = stop ? '수집을 중지했습니다.' :
                 done ? (mode === 'new' ? '신규 확인 종료 · +' + newCount.toLocaleString() + '명' +
                     (commitBaseline ? '' : ' · 전체 확인 불가') :
-                    completeFull ? '전체 갱신 완료 · ' + seen.size.toLocaleString() + '명' :
+                    completeFull ? '전체 수집 완료 · ' + seen.size.toLocaleString() + '명' :
                     '목록 끝 도달 · 전체 수 불일치 또는 누락 · 기존 목록 유지') :
                 reason || '페이지 이동으로 수집을 중단했습니다.';
         } catch (error) {
@@ -476,13 +533,12 @@
                     baseline = nextBaseline;
                 } catch { status.textContent += ' · 신규 수집 기준 저장 실패'; }
             }
-            render();
             running = false;
-            $('cfs-new').disabled = false;
             $('cfs-start').disabled = false;
-            $('cfs-new').textContent = canResume && mode === 'new' ? '신규 이어서 수집' : '신규 팔로워만 수집';
-            $('cfs-start').textContent = canResume && mode === 'full' ? '전체 이어서 수집' : '전체 목록 갱신';
+            $('cfs-new').textContent = canResume && mode === 'new' ? '신규 팔로워 이어서 수집' : '신규 팔로워 수집 시작';
+            $('cfs-start').textContent = canResume && mode === 'full' ? '전체 목록 이어서 수집' : '전체 목록 수집 시작';
             $('cfs-reset').disabled = false;
+            render();
         }
     }
     $('cfs-new').onclick = () => start('new');
@@ -506,8 +562,8 @@
         canResume = false;
         scanned = total = missing = newCount = 0;
         baseline.clear();
-        $('cfs-start').textContent = '전체 목록 갱신';
-        $('cfs-new').textContent = '신규 팔로워만 수집';
+        $('cfs-start').textContent = '전체 목록 수집 시작';
+        $('cfs-new').textContent = '신규 팔로워 수집 시작';
         localStorage.removeItem(KEY);
         localStorage.removeItem(BASE_KEY);
         status.textContent = '저장된 목록을 삭제했습니다.';
@@ -543,7 +599,7 @@
         $('cfs-fold').textContent = hidden ? '−' : '+';
     };
 
-    status.textContent = baseline.size ? '기존 목록 유지 · 신규 수집 가능' : '최초 1회 전체 목록 갱신이 필요합니다.';
+    status.textContent = baseline.size ? '기존 목록 유지 · 신규 수집 가능' : '최초 1회 전체 목록 수집이 필요합니다.';
     render();
     }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, {once:true});
