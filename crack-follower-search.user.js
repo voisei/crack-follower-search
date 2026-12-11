@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 팔로워 닉네임 검색기
 // @namespace    crack-follower-search
-// @version      2.1.1
+// @version      2.2.0
 // @updateURL    https://raw.githubusercontent.com/voisei/crack-follower-search/main/crack-follower-search.user.js
 // @downloadURL  https://raw.githubusercontent.com/voisei/crack-follower-search/main/crack-follower-search.user.js
 // @description  팔로워 자동 수집 및 닉네임 검색
@@ -102,13 +102,38 @@
         if (Array.isArray(ids) && ids.every(id => users.has(id))) baseline = new Set(ids);
     } catch {}
 
+    // A separate confirmed snapshot survives partial or failed collection.
+    const HISTORY_KEY = KEY + ':changes-v1';
+    let baselineReady = baseline.size > 0;
+    let confirmed = new Map([...baseline].map(id => [id, users.get(id)]));
+    let history = [];
+    let lastCheck = null;
+    let countStable = true;
+    let observedTotal = null;
+    try {
+        const state = JSON.parse(localStorage.getItem(HISTORY_KEY) || 'null');
+        if (state && Array.isArray(state.records) && Array.isArray(state.history)) {
+            const snapshot = new Map(state.records);
+            const valid = [...snapshot].every(([id, record]) =>
+                users.has(id) && typeof record?.name === 'string');
+            if (valid && snapshot.size === baseline.size &&
+                [...snapshot.keys()].every(id => baseline.has(id))) {
+                confirmed = snapshot;
+                baselineReady = true;
+            }
+            history = state.history.filter(batch => batch &&
+                Array.isArray(batch.added) && Array.isArray(batch.left) &&
+                Array.isArray(batch.renamed)).slice(0, 10);
+            lastCheck = state.lastCheck || null;
+        }
+    } catch {}
 
     // 검색창 생성
     const panel = document.createElement('div');
     panel.id = 'crack-search-panel';
     panel.innerHTML = `
         <div class="cfs-header">
-            <b>🐾 팔로워 검색기 v2.1.1</b>
+            <b>🐾 팔로워 검색기 v2.2</b>
             <button id="cfs-fold">−</button>
         </div>
         <div id="cfs-body">
@@ -131,6 +156,17 @@
             <div id="cfs-count"></div>
             <progress id="cfs-progress" max="1" value="0" style="width:100%;height:12px"></progress>
             <div id="cfs-results"></div>
+            <section class="cfs-mode" id="cfs-changes">
+                <div class="cfs-mode-title">📊 팔로워 변동 내역</div>
+                <div id="cfs-change-note" class="cfs-mode-desc"></div>
+                <div class="cfs-change-counts">
+                    <button id="cfs-added">신규 +0</button>
+                    <button id="cfs-left">이탈 −0</button>
+                    <button id="cfs-renamed">닉네임 0</button>
+                </div>
+                <select id="cfs-history-select" aria-label="변동 기록 선택"></select>
+                <div id="cfs-change-list" hidden></div>
+            </section>
             <div class="cfs-footer">
                 <button id="cfs-export">목록 내보내기</button>
                 <button id="cfs-reset">저장 목록 삭제</button>
@@ -254,6 +290,27 @@
             overflow-y: auto;
             min-height: 0;
         }
+        #crack-search-panel .cfs-change-counts {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 5px;
+        }
+        #crack-search-panel .cfs-change-counts button { padding: 9px 3px; }
+        #cfs-added { color: #23754c !important; background: #e8f5ed !important; }
+        #cfs-left { color: #a33b43 !important; background: #fcebec !important; }
+        #cfs-renamed { color: #6743a0 !important; background: #eee7fa !important; }
+        #crack-search-panel .cfs-change-counts button[aria-pressed="true"] {
+            outline: 2px solid currentColor;
+        }
+        #cfs-history-select {
+            width: 100%; margin-top: 8px; padding: 7px;
+            border: 1px solid #ddd; border-radius: 7px;
+            color: #333; background: #fff; font-size: 12px;
+        }
+        #cfs-change-list {
+            max-height: 240px; overflow-y: auto; margin-top: 6px;
+            font-size: 12px; line-height: 1.5;
+        }
         #cfs-status {
             color: #777;
             font-size: 12px;
@@ -292,6 +349,141 @@
     const results = $('cfs-results');
     const status = $('cfs-status');
 
+    let changeIndex = 0;
+    let changeType = '';
+    const changeLabels = {added: '신규', left: '이탈', renamed: '닉네임'};
+    const changeButtons = {added: 'cfs-added', left: 'cfs-left', renamed: 'cfs-renamed'};
+
+    function renderChanges() {
+        const select = $('cfs-history-select');
+        const list = $('cfs-change-list');
+        const batch = history[changeIndex];
+        $('cfs-change-note').textContent = lastCheck
+            ? '마지막 정상 확인: ' + new Date(lastCheck.at).toLocaleString('ko-KR') +
+              (lastCheck.mode === 'full' ? ' · 전체' : ' · 신규')
+            : '정상 수집 완료 후 변동을 비교합니다.';
+        select.replaceChildren();
+        if (!history.length) {
+            const option = document.createElement('option');
+            option.textContent = '저장된 변동 기록 없음';
+            select.appendChild(option);
+        }
+        history.forEach((entry, i) => {
+            const option = document.createElement('option');
+            option.value = String(i);
+            option.textContent = new Date(entry.at).toLocaleString('ko-KR') +
+                (entry.mode === 'full' ? ' · 전체 수집' : ' · 신규 수집');
+            select.appendChild(option);
+        });
+        select.disabled = !history.length;
+        if (batch) select.value = String(changeIndex);
+        for (const type of Object.keys(changeButtons)) {
+            const button = $(changeButtons[type]);
+            const count = batch?.counts?.[type] ?? batch?.[type]?.length ?? 0;
+            const unknown = type === 'left' && batch?.mode === 'new';
+            button.textContent = changeLabels[type] + ' ' +
+                (unknown ? '미확인' : (type === 'added' ? '+' : type === 'left' ? '−' : '') + count.toLocaleString());
+            button.disabled = !batch || unknown;
+            button.setAttribute('aria-pressed', String(changeType === type));
+        }
+        list.replaceChildren();
+        list.hidden = !batch || !changeType;
+        if (list.hidden) return;
+        if (changeType === 'left' && batch.mode === 'new') {
+            list.textContent = '이탈 여부는 전체 수집에서만 확인합니다.';
+            return;
+        }
+        const rows = batch[changeType] || [];
+        if (!rows.length) { list.textContent = '변동 없음'; return; }
+        // Render in small chunks so a large change list remains responsive.
+        let offset = 0;
+        function appendChunk() {
+            const oldMore = list.querySelector('.cfs-more');
+            oldMore?.remove();
+            for (const item of rows.slice(offset, offset + 100)) {
+                const row = document.createElement('div');
+                row.className = 'cfs-user';
+                const label = changeType === 'renamed' ? item.before + ' → ' + item.name : item.name;
+                if (item.url && item.url.startsWith(location.origin + '/profile/')) {
+                    const link = document.createElement('a');
+                    link.href = item.url;
+                    link.target = '_blank';
+                    link.rel = 'noopener noreferrer';
+                    link.textContent = label;
+                    row.appendChild(link);
+                } else row.textContent = label;
+                list.appendChild(row);
+            }
+            offset += 100;
+            if (offset < rows.length) {
+                const more = document.createElement('button');
+                more.className = 'cfs-more';
+                more.textContent = '100개 더 보기';
+                more.onclick = appendChunk;
+                list.appendChild(more);
+            }
+        }
+        appendChunk();
+        const count = batch.counts?.[changeType] ?? rows.length;
+        if (count > rows.length) {
+            const note = document.createElement('div');
+            note.textContent = '저장 한도: ' + rows.length.toLocaleString() + '개만 기록됨 (총 ' + count.toLocaleString() + '개)';
+            list.prepend(note);
+        }
+    }
+
+    function recordChanges(nextSnapshot, currentMode) {
+        const at = new Date().toISOString();
+        const added = [], left = [], renamed = [];
+        if (baselineReady) {
+            for (const [id, record] of nextSnapshot) {
+                const previous = confirmed.get(id);
+                if (!previous) added.push({name: record.name, url: record.url});
+                else if (previous.name !== record.name) renamed.push({
+                    before: previous.name, name: record.name, url: record.url
+                });
+            }
+            if (currentMode === 'full') {
+                for (const [id, record] of confirmed) {
+                    if (!nextSnapshot.has(id)) left.push({name: record.name, url: record.url});
+                }
+            }
+        }
+        // Keep recent non-empty change batches; initial baseline is not a new-follower event.
+        let nextHistory = history;
+        if (added.length || left.length || renamed.length) {
+            nextHistory = [{
+                at, mode: currentMode,
+                counts: {added: added.length, left: left.length, renamed: renamed.length},
+                added: added.slice(0, 1000), left: left.slice(0, 1000),
+                renamed: renamed.slice(0, 1000)
+            }, ...history].slice(0, 10);
+        }
+        const nextCheck = {at, mode: currentMode};
+        localStorage.setItem(HISTORY_KEY, JSON.stringify({
+            records: [...nextSnapshot], history: nextHistory, lastCheck: nextCheck
+        }));
+        confirmed = nextSnapshot;
+        baselineReady = true;
+        history = nextHistory;
+        lastCheck = nextCheck;
+        changeIndex = 0;
+        changeType = '';
+        renderChanges();
+    }
+
+    $('cfs-history-select').onchange = () => {
+        changeIndex = Number($('cfs-history-select').value);
+        changeType = '';
+        renderChanges();
+    };
+    for (const type of Object.keys(changeButtons)) {
+        $(changeButtons[type]).onclick = () => {
+            changeType = changeType === type ? '' : type;
+            renderChanges();
+        };
+    }
+
     function save() {
         try {
             localStorage.setItem(
@@ -318,8 +510,8 @@
             ` · 신규 +${newCount.toLocaleString()}명` +
             (keyword ? ` · 검색 ${matches.length}명` : '');
 
-        $('cfs-new-note').textContent = baseline.size ? '' : '최초 1회 전체 목록 수집을 완료해 주세요.';
-        $('cfs-new').disabled = running || !baseline.size;
+        $('cfs-new-note').textContent = baselineReady ? '' : '최초 1회 전체 목록 수집을 완료해 주세요.';
+        $('cfs-new').disabled = running || !baselineReady;
         $('cfs-stop').disabled = !running;
         $('cfs-progress').hidden = mode === 'new';
         $('cfs-progress').max = Math.max(total, scanned, 1);
@@ -374,7 +566,7 @@
         }
 
         // v2.0 did not persist a proof of a complete scan. Establish a baseline once.
-        if (requestedMode === 'new' && !baseline.size) {
+        if (requestedMode === 'new' && !baselineReady) {
             status.textContent = '먼저 전체 목록 수집을 완료해 주세요.';
             return;
         }
@@ -394,6 +586,8 @@
             knownStreak = 0;
             previousDate = Infinity;
             newestFirst = true;
+            countStable = true;
+            observedTotal = null;
         }
         mode = actualMode;
         const originalBaseline = baseline;
@@ -459,7 +653,11 @@
 
                 visited.add(cursor);
                 pages++;
-                if (Number.isFinite(data.totalCount) && data.totalCount >= 0) total = data.totalCount;
+                if (Number.isInteger(data.totalCount) && data.totalCount >= 0) {
+                    if (observedTotal !== null && observedTotal !== data.totalCount) countStable = false;
+                    observedTotal = data.totalCount;
+                    total = data.totalCount;
+                } else countStable = false;
                 let allKnown = data.followers.length > 0;
                 for (const item of data.followers) {
                     const date = Date.parse(item?.createdAt || '');
@@ -494,7 +692,7 @@
                 if (pages % 5 === 0) save();
 
                 if (!cursor) {
-                    completeFull = missing === 0 && scanned === total && seen.size === total;
+                    completeFull = countStable && observedTotal !== null && missing === 0 && scanned === total && seen.size === total;
                     if (mode === 'full' && completeFull) {
                         // Only remove old records after a verified complete scan.
                         users.clear();
@@ -507,7 +705,7 @@
                     break;
                 }
                 // Only stop early after two wholly known pages, with newest-first order observed.
-                if (mode === 'new' && newestFirst && knownStreak >= 2) {
+                if (mode === 'new' && newestFirst && missing === 0 && knownStreak >= 2) {
                     done = true;
                     commitBaseline = true;
                     break;
@@ -531,7 +729,11 @@
                     const nextBaseline = mode === 'full' ? new Set(seen.keys()) : new Set([...originalBaseline, ...seen.keys()]);
                     localStorage.setItem(BASE_KEY, JSON.stringify([...nextBaseline]));
                     baseline = nextBaseline;
-                } catch { status.textContent += ' · 신규 수집 기준 저장 실패'; }
+                    const nextSnapshot = mode === 'full'
+                        ? new Map(seen)
+                        : new Map([...confirmed, ...seen]);
+                    recordChanges(nextSnapshot, mode);
+                } catch { status.textContent += ' · 변동 기록 또는 수집 기준 저장 실패'; }
             }
             running = false;
             $('cfs-start').disabled = false;
@@ -554,7 +756,7 @@
     // 목록 저장 초기화
     $('cfs-reset').onclick = () => {
         if (running) return;
-        if (!confirm('저장한 팔로워 목록을 삭제할까요?')) return;
+        if (!confirm('저장한 팔로워 목록과 변동 내역을 모두 삭제할까요?')) return;
 
         users.clear();
         seen.clear();
@@ -562,10 +764,18 @@
         canResume = false;
         scanned = total = missing = newCount = 0;
         baseline.clear();
+        baselineReady = false;
+        confirmed.clear();
+        history = [];
+        lastCheck = null;
+        changeIndex = 0;
+        changeType = '';
         $('cfs-start').textContent = '전체 목록 수집 시작';
         $('cfs-new').textContent = '신규 팔로워 수집 시작';
         localStorage.removeItem(KEY);
         localStorage.removeItem(BASE_KEY);
+        localStorage.removeItem(HISTORY_KEY);
+        renderChanges();
         status.textContent = '저장된 목록을 삭제했습니다.';
         render();
     };
@@ -599,8 +809,9 @@
         $('cfs-fold').textContent = hidden ? '−' : '+';
     };
 
-    status.textContent = baseline.size ? '기존 목록 유지 · 신규 수집 가능' : '최초 1회 전체 목록 수집이 필요합니다.';
+    status.textContent = baselineReady ? '기존 목록 유지 · 신규 수집 가능' : '최초 1회 전체 목록 수집이 필요합니다.';
     render();
+    renderChanges();
     }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, {once:true});
     else init();
